@@ -1,15 +1,18 @@
-
 from common.i18n.dictionary import preprocess_dictionary
 
 dictionary = {
     "zh_CN": {
-        ("*", "Export to Hammer"): "导出到Hammer",
-        ("*", "ExampleAddon"): "示例插件",
-        ("*", "filepath"): "导出路径",
-        #这不是定义翻译的标准方式，但是preprocess_dictionary仍然支持这种方式。
+        ("*", "Source 2 Tools"): "Source 2 工具",
+        ("*", "Export"): "导出",
+        ("*", "Other Tools"): "其他工具",
+        ("*", "Output Folder"): "导出目录",
+        ("*", "Selected meshes: %d"): "已选网格: %d",
         ("Operator", "Change Language"): "切换语言",
-        ("Operator", "Change Hammer Unit"): "转为Hammer单位(开发中)",
+        ("Operator", "Convert to Hammer Units"): "转换为 Hammer 单位",
         ("Operator", "Add Outline"): "添加描边",
+        ("Operator", "Export Model"): "导出模型",
+        ("Operator", "Thickness"): "厚度",
+        ("Operator", "Outline Color"): "描边颜色",
     }
 }
 

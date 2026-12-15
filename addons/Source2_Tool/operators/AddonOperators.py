@@ -1,246 +1,264 @@
-import json
+"""Blender operators for the Source 2 Tool addon."""
+# NOTE: do not add "from __future__ import annotations" here: the framework's
+# auto_load evaluates annotations of Blender classes with empty globals.
 import os
+import traceback
+
 import bpy
-import keyvalues3 as kv3
+from mathutils import Matrix
+
 from ..config import __addon_name__
-from ..preference.AddonPreferences import ExampleAddonPreferences
+from .exporter import export_object, sanitize_asset_name, unique_name
 
-#切换界面语言
+
+# ---------------------------------------------------------------------------
+# 界面语言
+# ---------------------------------------------------------------------------
 class ChangeLanguage(bpy.types.Operator):
-    '''切换界面语言'''
-    bl_idname = "object.change_language"
-    bl_label = "Change Language"
+    """切换 Blender 界面语言（简体中文 / 英文）"""
 
-    # 确保在操作之前备份数据，用户撤销操作时可以恢复
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_idname = "source2_tool.change_language"
+    bl_label = "Change Language"
+    bl_description = "在简体中文与英文界面之间切换（不会自动保存用户偏好设置）"
+    bl_options = {'REGISTER'}
 
     @classmethod
-    def poll(cls, context: bpy.types.Context):
+    def poll(cls, context):
         return True
 
-    def execute(self, context: bpy.types.Context):
-        addon_prefs = bpy.context.preferences.addons[__addon_name__].preferences
-        assert isinstance(addon_prefs, ExampleAddonPreferences)
-        # 切换语言
-        prefs = bpy.context.preferences.view
-        if prefs.language == 'zh_CN':
-            prefs.language = 'en_US'
-        else:
-            prefs.language = 'zh_CN'
-        prefs.use_translate_interface = True
-        bpy.ops.wm.save_userpref()
+    def execute(self, context):
+        view = context.preferences.view
+        # Blender 4.x / 5.x 使用 zh_HANS 作为简体中文的语言标识。
+        view.language = 'en_US' if view.language == 'zh_HANS' else 'zh_HANS'
+        view.use_translate_interface = True
         return {'FINISHED'}
-#将物体尺寸从米转为英寸
+
+
+# ---------------------------------------------------------------------------
+# 单位换算
+# ---------------------------------------------------------------------------
 class ChangeHammerUnit(bpy.types.Operator):
-    '''将单位米转为英寸大小'''
-    bl_idname = "object.change_hammer_unit"
-    bl_label = "Change Hammer Unit"
+    """按 1 m = 39.37 Hammer 单位缩小选中的网格"""
 
-    # 确保在操作之前备份数据，用户撤销操作时可以恢复
+    bl_idname = "source2_tool.change_hammer_unit"
+    bl_label = "Convert to Hammer Units"
+    bl_description = "把选中网格的几何尺寸从米换算为 Hammer 单位（1 m = 39.37），并烘焙进网格数据；已转换过的物体会被跳过"
     bl_options = {'REGISTER', 'UNDO'}
 
-    @classmethod
-    def poll(cls, context: bpy.types.Context):
-        return len(context.selected_objects) > 0
-        #将物体尺寸从米转为英寸
+    UNIT_SCALE = 1.0 / 39.3700787
+    _FLAG = "source2_hammer_units_converted"
 
-    def execute(self, context: bpy.types.Context):
-        # 执行操作
-        bpy.context.active_object.scale /= 39.3700787
+    @classmethod
+    def poll(cls, context):
+        return any(obj.type == 'MESH' for obj in context.selected_editable_objects)
+
+    def execute(self, context):
+        converted = 0
+        skipped = 0
+        for obj in [o for o in context.selected_editable_objects if o.type == 'MESH']:
+            if obj.get(self._FLAG, False):
+                skipped += 1
+                continue
+            if obj.data.users > 1:
+                obj.data = obj.data.copy()
+            obj.data.transform(Matrix.Scale(self.UNIT_SCALE, 4))
+            obj.data.update()
+            obj[self._FLAG] = True
+            converted += 1
+
+        if converted == 0:
+            self.report({'INFO'}, "选中的网格已经换算过了")
+        elif skipped:
+            self.report({'INFO'}, "已换算 %d 个物体，跳过 %d 个已换算过的物体" % (converted, skipped))
+        else:
+            self.report({'INFO'}, "已换算 %d 个物体的尺寸（物体原点位置保持不变）" % converted)
         return {'FINISHED'}
-#一键添加描边
+
+
+# ---------------------------------------------------------------------------
+# 描边
+# ---------------------------------------------------------------------------
+_OUTLINE_MODIFIER_NAME = "Source2 Outline"
+_OUTLINE_MATERIAL_NAME = "Source2_Outline"
+_OUTLINE_MATERIAL_TAG = "source2_outline_material"
+
+
+def _get_outline_material(color):
+    material = None
+    for candidate in bpy.data.materials:
+        if candidate.get(_OUTLINE_MATERIAL_TAG, False):
+            material = candidate
+            break
+
+    if material is None:
+        material = bpy.data.materials.new(_OUTLINE_MATERIAL_NAME)
+        material[_OUTLINE_MATERIAL_TAG] = True
+        material.use_nodes = True
+
+    material.use_backface_culling = True
+    material.diffuse_color = (color[0], color[1], color[2], 1.0)
+
+    if material.node_tree is not None:
+        principled = next(
+            (node for node in material.node_tree.nodes if node.type == 'BSDF_PRINCIPLED'), None
+        )
+        if principled is not None:
+            principled.inputs["Base Color"].default_value = (color[0], color[1], color[2], 1.0)
+            if "Roughness" in principled.inputs:
+                principled.inputs["Roughness"].default_value = 1.0
+            if "Metallic" in principled.inputs:
+                principled.inputs["Metallic"].default_value = 0.0
+            specular = principled.inputs.get("Specular IOR Level")
+            if specular is None:
+                specular = principled.inputs.get("Specular")
+            if specular is not None:
+                specular.default_value = 0.0
+
+    return material
+
+
+def _add_outline_to_object(obj, outline_material, thickness):
+    mesh = obj.data
+    if mesh.users > 1:
+        obj.data = mesh.copy()
+        mesh = obj.data
+
+    slots = obj.material_slots
+    if len(slots) > 0 and slots[-1].material is outline_material:
+        slot_index = len(slots) - 1
+    else:
+        slot_index = len(slots)
+        mesh.materials.append(outline_material)
+
+    modifier = obj.modifiers.get(_OUTLINE_MODIFIER_NAME)
+    if modifier is None or modifier.type != 'SOLIDIFY':
+        modifier = obj.modifiers.new(_OUTLINE_MODIFIER_NAME, 'SOLIDIFY')
+    modifier.thickness = thickness
+    modifier.use_flip_normals = True
+    modifier.use_quality_normals = True
+    modifier.use_rim = True
+    # Solidify adds this offset to the face material index; Blender clamps the
+    # result to the last slot, so every generated shell face uses the outline.
+    modifier.material_offset = slot_index
+    modifier.material_offset_rim = slot_index
+
+
 class AddOutline(bpy.types.Operator):
-    '''一键添加描边'''
-    bl_idname = "object.add_outline"
+    """一键添加/更新描边：Solidify 修改器 + 背面剔除的描边材质"""
+
+    bl_idname = "source2_tool.add_outline"
     bl_label = "Add Outline"
-
-    # 确保在操作之前备份数据，用户撤销操作时可以恢复
+    bl_description = "为选中的网格添加或更新描边修改器与描边材质，可重复点击而不会叠加"
     bl_options = {'REGISTER', 'UNDO'}
 
-    @classmethod
-    def poll(cls, context: bpy.types.Context):
-        return len(context.selected_objects) > 0
-
-    def execute(self, context: bpy.types.Context):
-        # 添加实体化修改器
-        bpy.ops.object.modifier_add(type='SOLIDIFY')
-        modifier = bpy.context.object.modifiers["实体化"]
-        modifier.thickness = 0.05
-        modifier.use_flip_normals = True
-        modifier.use_quality_normals = True
-        modifier.material_offset = 1
-        modifier.use_rim = True
-        obj = context.active_object
-        # 添加一个新的材质槽
-        bpy.ops.object.material_slot_add()
-
-        # Create a new material
-        black_material = bpy.data.materials.new(name="OutLine")
-        black_material.use_nodes = True
-
-        #将材质赋予材质槽
-        obj.material_slots[1].material = black_material
-        bpy.context.object.active_material.use_backface_culling = True
-        return {'FINISHED'}
-#导出模型和材质
-class ExportModel(bpy.types.Operator):
-    '''导出模型和材质'''
-    bl_idname = "object.export_model"
-    bl_label = "Export Model"
-
-    # 确保在操作之前备份数据，用户撤销操作时可以恢复
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context: bpy.types.Context):
-        return len(context.selected_objects) > 0
-
-    def execute(self, context: bpy.types.Context):
-        # 执行操作
-        addon_prefs = context.preferences.addons[__addon_name__].preferences
-        # 获取选中的物体
-        selected_objects = bpy.context.selected_objects
-        for obj in selected_objects:
-            # 清除所有选择
-            bpy.ops.object.select_all(action='DESELECT')
-            # 选择当前物体
-            obj.select_set(True)
-            bpy.context.view_layer.objects.active = obj  # 设置活动对象
-            # 获取选中物体的名称
-            select_name = obj.name
-            # 获取导出路径
-            directory = os.path.join(addon_prefs.filepath, select_name)
-            #导出FBX文件
-            export_fbx(obj, directory)
-            #导出PBR材质贴图生成vmat文件
-            export_pbr_textures(obj, directory)
-            #导出VMDL文件
-            export_vmdl(select_name, directory,obj)
-            # 提示用户导出成功
-            self.report({'INFO'}, f"已导出 {directory}")
-        return {'FINISHED'}
-
-#导出PBR材质和创建vmat
-def export_pbr_textures(obj, export_dir):
-    if not os.path.exists(export_dir):
-        os.makedirs(export_dir)
-    for mat_slot in obj.material_slots:
-        mat = mat_slot.material
-        json_path = os.path.join(os.path.dirname(__file__), "templates", "material.vmat")
-        with open(json_path, "r", encoding="utf-8-sig") as file:
-            data = json.load(file)
-        if mat and mat.use_nodes:
-            for node in mat.node_tree.nodes:
-            # 查找图像纹理节点
-                if node.type == 'TEX_IMAGE':
-                    image = node.image
-                    if image:
-                        # 导出漫反射贴图
-                        if "Base Color" in node.label:
-                            image_path = os.path.join(export_dir, "texture", f"{mat.name}_diffuse.png")
-                            savepng(image, image_path)
-                            path = os.path.join("models", obj.name, "texture", f"{mat.name}_diffuse.png").replace("\\", "/")
-                            data["Layer0"]["TextureColor"] = path
-                        # 导出法线贴图
-                        if "Normal" in node.label:
-                            normal_path = os.path.join(export_dir, "texture", f"{mat.name}_normal.png")
-                            savepng(image, normal_path)
-                            path = os.path.join("models", obj.name, "texture", f"{mat.name}_normal.png").replace("\\", "/")
-                            data["Layer0"]["TextureNormal"] = path
-                        # 导出粗糙度贴图
-                        if "Roughness" in node.label:
-                            roughness_path = os.path.join(export_dir, "texture", f"{mat.name}_roughness.png")
-                            savepng(image, roughness_path)
-                            path = os.path.join("models", obj.name, "texture", f"{mat.name}_roughness.png").replace("\\", "/")
-                            data["Layer0"]["TextureRoughness"] = path
-                        # 导出金属度贴图
-                        if "Metallic" in node.label:
-                            metallic_path = os.path.join(export_dir, "texture", f"{mat.name}_metallic.png")
-                            savepng(image, metallic_path)
-                            path = os.path.join("models", obj.name, "texture", f"{mat.name}_metallic.png").replace("\\", "/")
-                            data["Layer0"]["F_SPECULAR"] = "1"
-                            data["Layer0"]["F_METALNESS_TEXTURE"] = "1"
-                            data["Layer0"]["TextureMetalness"] = path
-                        # 导出透明度贴图
-                        if "Alpha" in node.label:
-                            opacity_path = os.path.join(export_dir, "texture", f"{mat.name}_opacity.png")
-                            savepng(image, opacity_path)
-                            path = os.path.join("models", obj.name, "texture", f"{mat.name}_opacity.png").replace("\\", "/")
-                            data["Layer0"]["F_TRANSLUCENT"] = "1"
-                            data["Layer0"]["TextureTranslucency"] = path
-                        # 导出发光贴图
-                        if "Emission" in node.label:
-                            emission_path = os.path.join(export_dir, "texture", f"{mat.name}_emission.png")
-                            savepng(image, emission_path)
-                            path = os.path.join("models", obj.name, "texture", f"{mat.name}_emission.png").replace("\\", "/")
-                            data["Layer0"]["F_SPECULAR"] = "1"
-                            data["Layer0"]["TextureSelfIllumMask"] = path
-        modified_content = dict_to_string(data)
-        # 保存修改后的数据
-        output_file = os.path.join(export_dir, "texture", mat.name + ".vmat")
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(modified_content)
-
-# 保存图片
-def savepng(image, path):
-    image.filepath_raw = path
-    image.file_format = 'PNG'
-    image.save()
-
-# 导出FBX文件
-def export_fbx(obj, export_dir):
-    if not os.path.exists(export_dir):
-        os.makedirs(export_dir)
-    filepath = os.path.join(export_dir, f"{obj.name}.fbx")
-    bpy.ops.export_scene.fbx(
-        filepath=filepath,
-        use_selection=True,
-        global_scale=1.0,
-        axis_forward='X',
-        axis_up='Z',
-        object_types={'MESH'},
-        bake_space_transform=True
+    thickness: bpy.props.FloatProperty(
+        name="Thickness",
+        description="描边厚度（Blender 单位）",
+        default=0.05,
+        min=0.0,
+        soft_max=1.0,
+        precision=4,
+        unit='LENGTH',
+    )
+    color: bpy.props.FloatVectorProperty(
+        name="Outline Color",
+        description="描边颜色",
+        subtype='COLOR',
+        size=3,
+        default=(0.0, 0.0, 0.0),
+        min=0.0,
+        max=1.0,
     )
 
-# 导出VMDL文件
-def export_vmdl(select_name, directory, obj):
-    # 读取Vmdl模板文件
-    template = os.path.join(os.path.dirname(__file__), "templates", "model.vmdl")
-    bt_config = kv3.read(template)
-    # 修改模型路径
-    for child in bt_config["rootNode"]["children"]:
-        if child["_class"] == "RenderMeshList":
-            for render_child in child["children"]:
-                # 检查子节点是否有 filename 并进行修改
-                if "filename" in render_child:
-                    path = os.path.join("models", select_name, select_name + ".fbx").replace("\\", "/")
-                    render_child["filename"] = path  # 修改文件名
-    # 修改材质路径
-    for child in bt_config["rootNode"]["children"]:
-        if child["_class"] == "MaterialGroupList":
-            for material_group in child["children"]:
-                if material_group["_class"] == "DefaultMaterialGroup" and "remaps" in material_group:
-                    for mat_slot in obj.material_slots:
-                        mat = mat_slot.material
-                        remap = {
-                            "from": f"{mat.name}.vmat",
-                            "to": os.path.join("models", select_name, "texture", f"{mat.name}.vmat").replace(
-                                "\\", "/")
-                        }
-                        material_group["remaps"].append(remap)
-    # 写入VMDL 文件
-    savename = os.path.join(directory, select_name + ".vmdl")
-    kv3.write(bt_config, savename)
-#将字典转换为vmat格式
-def dict_to_string( data, indent=0):
-    result = ""
-    for key, value in data.items():
-        if isinstance(value, dict):
-            result += " " * indent + key + " {\n"
-            result += dict_to_string(value, indent + 4)
-            result += " " * indent + "}\n"
-        else:
-            result += " " * indent + f'{key} "{value}"\n'
-    return result
+    @classmethod
+    def poll(cls, context):
+        return any(obj.type == 'MESH' for obj in context.selected_editable_objects)
+
+    def execute(self, context):
+        targets = [obj for obj in context.selected_editable_objects if obj.type == 'MESH']
+        if not targets:
+            self.report({'ERROR'}, "请选择至少一个网格物体")
+            return {'CANCELLED'}
+
+        outline_material = _get_outline_material(tuple(self.color))
+        for obj in targets:
+            _add_outline_to_object(obj, outline_material, self.thickness)
+        return {'FINISHED'}
 
 
+# ---------------------------------------------------------------------------
+# 导出
+# ---------------------------------------------------------------------------
+class ExportModel(bpy.types.Operator):
+    """一键导出选中的网格为 s&box 可用的模型与材质"""
+
+    bl_idname = "source2_tool.export_model"
+    bl_label = "Export Model"
+    bl_description = "为每个选中的网格导出 FBX、贴图、vmat 和 vmdl 到设置的 models 目录"
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return any(obj.type == 'MESH' for obj in context.selected_objects)
+
+    def execute(self, context):
+        addon = context.preferences.addons.get(__addon_name__)
+        if addon is None or addon.preferences is None:
+            self.report({'ERROR'}, "找不到插件偏好设置")
+            return {'CANCELLED'}
+        addon_prefs = addon.preferences
+
+        raw_path = (addon_prefs.filepath or "").strip()
+        if not raw_path:
+            self.report({'ERROR'}, "请先在面板或插件偏好设置中设置导出目录（s&box 内容根目录下的 models 文件夹）")
+            return {'CANCELLED'}
+
+        output_root = os.path.abspath(bpy.path.abspath(raw_path))
+        try:
+            os.makedirs(output_root, exist_ok=True)
+        except OSError as exc:
+            self.report({'ERROR'}, "无法创建导出目录: %s" % exc)
+            return {'CANCELLED'}
+
+        objects = [obj for obj in context.selected_objects if obj.type == 'MESH']
+        if not objects:
+            self.report({'ERROR'}, "请选择至少一个网格物体")
+            return {'CANCELLED'}
+
+        warnings = []
+        if os.path.basename(os.path.normpath(output_root)).lower() != "models":
+            warnings.append(
+                "导出目录名不是 models：vmat/vmdl 中的资源路径固定以 models/ 开头，"
+                "请把导出目录设为 s&box 内容根目录下的 models 文件夹"
+            )
+
+        used_object_names = set()
+        failures = []
+        exported = 0
+
+        window_manager = getattr(context, "window_manager", None)
+        if window_manager is not None:
+            window_manager.progress_begin(0, len(objects))
+        try:
+            for index, obj in enumerate(objects):
+                safe_object_name = unique_name(sanitize_asset_name(obj.name, "model"), used_object_names)
+                try:
+                    warnings.extend(export_object(context, obj, output_root, safe_object_name))
+                    exported += 1
+                except Exception as exc:  # keep exporting the remaining objects
+                    failures.append("%s: %s" % (obj.name, exc))
+                    traceback.print_exc()
+                if window_manager is not None:
+                    window_manager.progress_update(index + 1)
+        finally:
+            if window_manager is not None:
+                window_manager.progress_end()
+
+        if warnings:
+            self.report({'WARNING'}, "；".join(warnings[:8]))
+        if failures:
+            self.report({'ERROR'}, "部分物体导出失败 (%d 个): %s" % (len(failures), " | ".join(failures[:8])))
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, "已导出 %d 个模型到 %s" % (exported, output_root))
+        return {'FINISHED'}

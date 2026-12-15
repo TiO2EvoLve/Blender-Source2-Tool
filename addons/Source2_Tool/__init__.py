@@ -10,13 +10,13 @@ from ...common.i18n.i18n import load_dictionary
 # Add-on info
 bl_info = {
     "name": "Source 2 Tool",
-    "author": "[TiO2 EvoLve]",
-    "blender": (3, 5, 0),
-    "version": (0, 0, 1),
-    "description": "a tool for Source 2",
+    "author": "TiO2EvoLve",
+    "blender": (4, 2, 0),
+    "version": (0, 1, 0),
+    "description": "One-click export of models and materials for s&box (Source 2)",
     "warning": "",
-    "doc_url": "[https://github.com/TiO2EvoLve/Blender-Source2-Tool]",
-    "tracker_url": "[https://github.com/TiO2EvoLve/Blender-Source2-Tool/issues]",
+    "doc_url": "https://github.com/TiO2EvoLve/Blender-Source2-Tool",
+    "tracker_url": "https://github.com/TiO2EvoLve/Blender-Source2-Tool/issues",
     "support": "COMMUNITY",
     "category": "3D View"
 }
